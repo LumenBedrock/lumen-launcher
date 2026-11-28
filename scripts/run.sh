@@ -1,9 +1,23 @@
 #!/usr/bin/env bash
-# Run the locally built Lumen launcher. Game data lives in the visible folder ~/Lumen
-# (versions, mods, worlds, lumen.conf ...); the launcher's own settings live in
-# ~/.config/lumen-launcher and ~/.cache/lumen-launcher.
+# Run the locally built Lumen launcher.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ "$(uname -s)" = Darwin ]; then
+  DEFAULT_APP="$ROOT/build/macos-engine/Minecraft Bedrock Launcher.app"
+  if [ ! -x "$DEFAULT_APP/Contents/MacOS/mcpelauncher-client" ]; then
+    DEFAULT_APP='/Applications/Minecraft Bedrock Launcher.app'
+  fi
+  ENGINE_DIR="${MCPELAUNCHER_APP:-$DEFAULT_APP}/Contents/MacOS"
+  if [ ! -x "$ENGINE_DIR/mcpelauncher-client" ] || ! lipo -verify_arch "$(uname -m)" "$ENGINE_DIR/mcpelauncher-client" 2>/dev/null; then
+    echo "Install the matching macOS build of Minecraft Bedrock Launcher in /Applications (or set MCPELAUNCHER_APP)." >&2
+    exit 1
+  fi
+  export PATH="$ENGINE_DIR:$PATH"
+  exec "$ROOT/build/mcpelauncher-ui-qt/mcpelauncher-ui-qt" "$@"
+fi
+
+# Linux data and settings.
 LUMEN_HOME="${LUMEN_HOME:-$HOME/Lumen}"
 if ps -eo comm | grep -q mcpelauncher-cl; then echo "game already running" >&2; exit 1; fi
 mkdir -p "$HOME/.local/share/lumen-launcher" "$LUMEN_HOME"
