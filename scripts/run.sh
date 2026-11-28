@@ -4,7 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ "$(uname -s)" = Darwin ]; then
-  ENGINE_DIR="${MCPELAUNCHER_APP:-/Applications/Minecraft Bedrock Launcher.app}/Contents/MacOS"
+  DEFAULT_APP="$ROOT/build/macos-engine/Minecraft Bedrock Launcher.app"
+  if [ ! -x "$DEFAULT_APP/Contents/MacOS/mcpelauncher-client" ]; then
+    DEFAULT_APP='/Applications/Minecraft Bedrock Launcher.app'
+  fi
+  ENGINE_DIR="${MCPELAUNCHER_APP:-$DEFAULT_APP}/Contents/MacOS"
   if [ ! -x "$ENGINE_DIR/mcpelauncher-client" ] || ! lipo -verify_arch "$(uname -m)" "$ENGINE_DIR/mcpelauncher-client" 2>/dev/null; then
     echo "Install the matching macOS build of Minecraft Bedrock Launcher in /Applications (or set MCPELAUNCHER_APP)." >&2
     exit 1

@@ -71,7 +71,7 @@ Needs `qt6-base qt6-declarative qt6-svg qt6-webengine qt6-5compat qt6-tools`. `p
 ## Build from source (macOS, Apple Silicon)
 
 Install the [upstream Minecraft Bedrock Launcher for macOS](https://github.com/minecraft-linux/macos-builder/releases)
-in `/Applications` and check its release notes for Minecraft compatibility. Set `MCPELAUNCHER_APP` to the `.app` path if you installed it elsewhere.
+in `/Applications`. The engine build uses its bundled graphics libraries and adds the Android signal-mask shim needed by recent Minecraft versions. Set `MCPELAUNCHER_APP` when building the engine if you installed the upstream app elsewhere.
 
 ```sh
 brew install cmake ninja libzip pkgconf protobuf openssl@3 qtdeclarative qtsvg qtwebengine qttools
@@ -81,8 +81,9 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_M
   -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
   -DLAUNCHER_VERSIONDB_URL=https://raw.githubusercontent.com/minecraft-linux/mcpelauncher-versiondb/master
 cmake --build build --target mcpelauncher-ui-qt
+scripts/build-macos-engine.sh
 scripts/run.sh
 ```
 
-Lumen shares game data with the upstream launcher in `~/Library/Application Support/mcpelauncher`.
+Lumen shares game data with the upstream launcher in `~/Library/Application Support/mcpelauncher`. The engine build extracts the verified ARM64 `mcpelauncher-updates` release into its `mods` folder.
 The in-game Lumen mod requires a separate macOS build.
