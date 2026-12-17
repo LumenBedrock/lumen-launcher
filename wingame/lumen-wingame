@@ -1,0 +1,1425 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""lumen-wingame: Minecraft for Windows (GDK) on Linux for the Lumen launcher. Interface and JSON schema: README.md.
+
+xodus-cli run (licence check, decrypts the exe into memfds) -> this file again as its "wine" program (stage 2: copies
+the memfds to /dev/shm, raises the stack reserve) -> umu-run (Steam Linux Runtime) -> GDK-Proton-xuser.
+Technique follows mcbe-qol/tools/gdk_run.sh, gdk_inject.sh and BedrockOnLinux (read only, nothing taken over).
+"""
+import base64
+import concurrent.futures
+import ctypes
+import datetime
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import pty
+import re
+import secrets
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import termios
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zlib
+from pathlib import Path
+
+DATA = Path(os.environ.get("LUMEN_WINGAME_DIR") or Path.home() / "Lumen" / "wingame")
+ENGINE, UMU_RUN, XODUS_DIR = DATA / "engine", DATA / "umu" / "umu-run", DATA / "xodus"
+PREFIX, GAMES, LOGS, ACCOUNTS = DATA / "prefix", DATA / "games", DATA / "logs", DATA / "accounts"
+ACTIVE = XHOME = KEYRING = DEVICE_JSON = None  # the active saved account: its number, xodus home, keyring, device.json
+XODUS = Path(os.environ.get("LUMEN_WINGAME_XODUS") or XODUS_DIR / "xodus-cli")
+STAGE_DIR = Path("/dev/shm")
+SELF = Path(__file__).resolve()
+
+PINS = {  # name -> (url, sha256 of the archive); the hashes are those of the archives verified on the dev PC
+    "xodus": ("https://github.com/Wyze3306/BedrockOnLinux/releases/download/xodus-64d39eb87a56-p15/"
+              "xodus-cli-64d39eb87a56-p15.tar.gz", "438a4b7189043b1a82a062ebd059fffedcc30741352ad8ddcb43ed1a03f5c42b"),
+    "umu": ("https://github.com/Open-Wine-Components/umu-launcher/releases/download/1.4.3/umu-launcher-1.4.3-zipapp.tar",
+            "3f8fdc033f547afdb3408ea48ad07194769405148dcfa2b2f945b7fb368a33bb"),
+    "engine": ("https://github.com/Wyze3306/BedrockOnLinux/releases/download/engine-wow64-archs-native28/"
+               "GDK-Proton-xuser-wow64-archs-native28.tar.gz",
+               "1dfbacaced7a2a3e3fcc4e23a1727ee82b3a98f0fa88fc6bcf0675c7c9c66fb0"),
+}
+for _name in PINS:
+    _over = os.environ.get(f"LUMEN_WINGAME_PIN_{_name.upper()}", "").split()
+    if len(_over) == 2:
+        PINS[_name] = tuple(_over)
+INDEX_URL = os.environ.get("LUMEN_WINGAME_INDEX_URL") or \
+    "https://raw.githubusercontent.com/MinecraftBedrockArchiver/GdkLinks/master/urls.json"
+CONTENT_ID = "7792d9ce-355a-493c-afbd-768f4a77c3b0"  # Minecraft for Windows (release) in every CDN path
+VERSION_RE = re.compile(r"\d+(\.\d+){1,3}")
+EXE = "Minecraft.Windows.exe"
+PACKAGE = ".xodus-streaming.msixvc"  # the encrypted package xodus-cli decrypts the exe from at every start
+GAMEINPUT = PREFIX / "drive_c/Program Files/Microsoft GameInput"
+TARGETS = {"xodus": XODUS_DIR / "xodus-cli", "umu": UMU_RUN, "engine": ENGINE / "proton"}  # what each pin installs
+
+# What xodus-cli prints, as BedrockOnLinux's xodus.py quotes it (not seen here: no online run was allowed)
+NOT_OWNED = re.compile(r"package was not found|is it owned by the user|not entitled to this content", re.I)
+DEVICE_LIMIT = re.compile(r"device group is full", re.I)
+SESSION_REFUSED = re.compile(r"Exchange token supports only singular token[^\n]*Fault|"
+                             r"Microsoft session was refused again after signing it in afresh", re.I)
+NO_SESSION = re.compile(r"unable to initialize credentials|invalid sts token|no user token|not logged in|"
+                        r"didn'?t log in|un(sup|sp)ported (user )?token|failed to get exchange ms token", re.I)
+LICENSE_UNREADABLE = re.compile(r"the license could not be read|unknown variant `[^`]*`, expected one of", re.I)
+NO_ROOM = re.compile(r"not enough free disk space|no space left on device|os error 28", re.I)
+NO_NETWORK = re.compile(r"Error making a request|error sending request|dns error|failed to lookup address|"
+                        r"Connection refused|Network is unreachable", re.I)
+# One indicatif frame: "<label>  12.5 MiB/ 862.0 MiB <rate> [#####>---] 1%"; the "Downloading" bar is the total
+FRAME = re.compile(r"(\S.{0,29}?)\s{2,}([\d.]+)\s*([KMGT]?i?B)\s*/\s*([\d.]+)\s*([KMGT]?i?B)[^\[\]]*\[[^\]]*\]\s*\d+\s*%")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+UNITS = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40,
+         "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12}
+
+JSON = False
+
+
+class Fail(Exception):
+    def __init__(self, code, message, detail=""):
+        super().__init__(message)
+        self.code, self.message, self.detail = code, message, detail
+
+
+_last_progress = {}
+
+
+def progress(phase, done=0, total=0):
+    now = time.monotonic()
+    if phase in _last_progress and now - _last_progress[phase] < 0.25 and done != total:
+        return
+    _last_progress[phase] = now
+    line = json.dumps({"progress": {"phase": phase, "done": done, "total": total}}) if JSON else \
+        (f"{phase} {done}/{total}" if total else phase)
+    print(line, file=sys.stderr, flush=True)
+
+
+def log_file(name, mode="a"):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    f = open(LOGS / f"{name}.log", mode, encoding="utf-8", errors="replace")
+    f.write(f"== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(sys.argv[1:])}\n")
+    f.flush()
+    return f
+
+
+def die_with_parent():  # preexec_fn: a cancelled helper (launcher kills it) takes its xodus/umu child along
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+def classify(text):
+    """(code, message) for a known xodus-cli failure in text, else None."""
+    if DEVICE_LIMIT.search(text):
+        return ("ERR_LICENSE_DEVICE_LIMIT", "This Microsoft account already uses its ten Microsoft Store devices. "
+                "Remove old ones at account.microsoft.com/devices/content, then try again.")
+    if NOT_OWNED.search(text):
+        return ("ERR_LICENSE_NOT_ENTITLED", "This Microsoft account does not own Minecraft for Windows. "
+                "Sign in with the account that bought it.")
+    if SESSION_REFUSED.search(text) and not NO_NETWORK.search(text):
+        return ("ERR_AUTH_SESSION_REFUSED", "Microsoft no longer accepts this PC's sign-in. Sign out, sign in again, "
+                "then try again.")
+    if NO_SESSION.search(text):
+        return ("ERR_AUTH_INTERACTION_REQUIRED", "The Microsoft sign-in has expired. Sign in again.")
+    if LICENSE_UNREADABLE.search(text):
+        return ("ERR_LICENSE_UNREADABLE", "Microsoft sent a Minecraft licence that could not be read. "
+                "Wait a few minutes, then try again.")
+    if NO_ROOM.search(text):
+        return ("ERR_WRITE_TARGET", "The disk is full. Free some space, then try again.")
+    if NO_NETWORK.search(text):
+        return ("ERR_NO_NETWORK", "A Microsoft server could not be reached. Check the internet connection.")
+    return None
+
+
+def last_line(text):
+    lines = [x.strip() for x in text.splitlines() if x.strip() and not x.startswith(("note:", "== "))]
+    return lines[-1][:300] if lines else ""
+
+
+# ---------------------------------------------------------------- state
+
+def pin_ok(name):
+    try:
+        return (DATA / f"{name}.pin").read_text().strip() == PINS[name][1] and TARGETS[name].is_file()
+    except OSError:
+        return False
+
+
+def pins_ready():
+    xodus_ok = XODUS.is_file() if "LUMEN_WINGAME_XODUS" in os.environ else pin_ok("xodus") and XODUS.is_file()
+    return xodus_ok and pin_ok("umu") and pin_ok("engine")
+
+
+def engine_ready():
+    return pins_ready() and prefix_current()
+
+
+def signed_in():  # entries `xodus-cli login` writes; a keyring with device tokens only is no sign-in
+    if KEYRING is None:
+        return False
+    try:
+        blob = KEYRING.read_bytes()
+    except OSError:
+        return False
+    return b'"user-tokens"' in blob and b'"user-DA"' in blob
+
+
+def installed(game):
+    return ((game / EXE).is_file() and (game / PACKAGE).is_file() and
+            any((game / m).is_file() for m in ("appxmanifest.xml", "AppxManifest.xml")))
+
+
+def installed_versions():
+    found = [d.name for d in GAMES.iterdir() if VERSION_RE.fullmatch(d.name) and installed(d)] if GAMES.is_dir() else []
+    return sorted(found, key=version_key, reverse=True)
+
+
+def version_key(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def proc_env(pid):
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    return dict(kv.split("=", 1) for kv in raw.decode(errors="replace").split("\0") if "=" in kv)
+
+
+def prefix_pids():
+    out = []
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit() and int(p.name) != os.getpid():
+            env = proc_env(p.name)
+            if env and env.get("WINEPREFIX", "").rstrip("/") in (str(PREFIX), str(PREFIX / "pfx")):  # Proton appends pfx/
+                out.append(int(p.name))
+    return out
+
+
+def find_game():
+    """pid of the game's Wine process (the image itself is an unlinked staged file, so match the command line)."""
+    for pid in prefix_pids():
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if Path(exe).name.startswith("wine") and EXE.encode() in cmd and not cmd.startswith(b"start.exe"):
+            return pid
+    return None
+
+
+def stop_prefix():
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = prefix_pids()
+        if not pids:
+            break
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        time.sleep(2)
+
+
+# ---------------------------------------------------------------- downloads
+
+def fetch(name):
+    """Pinned archive -> verified temp file (deleted again by the caller's unpack)."""
+    url, sha = PINS[name]
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = DATA / f".{name}.part"
+    h, done = hashlib.sha256(), 0
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            while chunk := r.read(1 << 20):
+                f.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                progress(name, done, total)
+    except urllib.error.HTTPError as e:
+        tmp.unlink(missing_ok=True)
+        raise Fail("ERR_DOWNLOAD_FAILED", f"The {name} download is not available.", f"{url}: {e}")
+    except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as e:
+        tmp.unlink(missing_ok=True)
+        raise Fail("ERR_NO_NETWORK", f"The {name} download failed. Check the internet connection.", f"{url}: {e}")
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        raise Fail("ERR_WRITE_TARGET", "The disk is full or not writable. Free some space, then try again.", str(e))
+    if h.hexdigest() != sha:
+        tmp.unlink(missing_ok=True)
+        raise Fail("ERR_HASH_MISMATCH", f"The downloaded {name} is not the expected file, so it was not installed.",
+                   f"{url}: sha256 {h.hexdigest()}, expected {sha}")
+    return tmp
+
+
+def unpack(name, archive):
+    progress("unpack")
+    staging = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=DATA))
+    try:
+        with tarfile.open(archive) as t:
+            t.extractall(staging, filter="data")  # refuses absolute paths and links leaving the folder
+    except (tarfile.TarError, OSError) as e:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise Fail("ERR_ENGINE_INSTALL_FAILED", f"Unpacking the {name} failed.", str(e))
+    finally:
+        archive.unlink(missing_ok=True)
+    return staging
+
+
+def replace_dir(src, dst):
+    old = dst.with_name(dst.name + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if dst.exists():
+        os.replace(dst, old)
+    os.replace(src, dst)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def place(name, staging):
+    want = {"xodus": staging / "xodus-cli", "umu": staging / "umu" / "umu-run",
+            "engine": staging / "GDK-Proton-xuser" / "proton"}[name]
+    if not want.is_file():
+        shutil.rmtree(staging, ignore_errors=True)
+        raise Fail("ERR_ENGINE_INSTALL_FAILED", f"The {name} archive does not hold what was expected.", str(want))
+    if name == "xodus":
+        replace_dir(staging, XODUS_DIR)
+    elif name == "engine":
+        replace_dir(want.parent, ENGINE)
+    else:  # umu keeps its Steam runtime (umu/steamrt3) beside umu-run: replace the one file
+        UMU_RUN.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(want, UMU_RUN)
+    shutil.rmtree(staging, ignore_errors=True)
+    (DATA / f"{name}.pin").write_text(PINS[name][1] + "\n")
+
+
+def http_json(url):
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise Fail("ERR_CATALOG_UNAVAILABLE", "The list of Minecraft versions could not be read.", f"{url}: {e}")
+    except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as e:
+        raise Fail("ERR_NO_NETWORK", "The list of Minecraft versions could not be loaded. Check the internet "
+                   "connection.", f"{url}: {e}")
+    except ValueError as e:
+        raise Fail("ERR_CATALOG_UNAVAILABLE", "The list of Minecraft versions could not be read.", f"{url}: {e}")
+
+
+def catalogue():
+    """{version: [mirror urls]} of the release channel. The index is a third party's list of Microsoft CDN
+    locations, so every URL must point at Microsoft's asset hosts and at this product's content id."""
+    data = http_json(INDEX_URL)
+    channel = data.get("release") if isinstance(data, dict) else None
+    if not isinstance(channel, dict):
+        raise Fail("ERR_CATALOG_UNAVAILABLE", "The list of Minecraft versions could not be read.", "no 'release' map")
+    out = {}
+    for ver, urls in channel.items():
+        if not (isinstance(ver, str) and VERSION_RE.fullmatch(ver) and isinstance(urls, list)):
+            continue
+        good = []
+        for u in urls:
+            p = urllib.parse.urlparse(u) if isinstance(u, str) else None
+            host = (p.hostname or "") if p else ""
+            if p and p.scheme in ("http", "https") and (host == "xboxlive.com" or host.endswith(".xboxlive.com")) \
+                    and p.path.lower().endswith(".msixvc") and CONTENT_ID in p.path.lower():
+                good.append(u)
+        if good:
+            out[ver] = good
+    return out
+
+
+# ---------------------------------------------------------------- engine and prefix
+
+def umu_env():
+    env = dict(os.environ)
+    env.update(PROTONPATH=str(ENGINE), PROTON_VERB="run", PROTON_USE_WOW64="1", WINEPREFIX=str(PREFIX),
+               STEAM_COMPAT_CLIENT_INSTALL_PATH=str(DATA / "steamcompat"), UMU_FOLDERS_PATH=str(DATA),
+               UMU_RUNTIME_UPDATE="0", GAMEID="umu-default")
+    env.setdefault("WINEDEBUG", "-all")
+    (DATA / "steamcompat").mkdir(parents=True, exist_ok=True)
+    return env
+
+
+def winpath(p):
+    return "Z:" + str(p).replace("/", "\\")
+
+
+# Imported into every prefix. OEM ConsoleMode: the game reads it to pick its store backend; without the key (a real
+# Windows PC) it takes the "win10.onestore"/"uwp.store" path, and a prefix without it stayed at 39% of loading while
+# the rig prefix with 8 loads (believed cause, not proven live). 8 selects "xboxone.store", which WineGDK serves (any
+# value <= 0x40 outside 0x10/0x20/0x21/0x30/0x31/0x40 does; seen in the 1.26.50 exe, function at RVA 0xe0217cc; 8 as
+# BedrockOnLinux and the rig prefix have it). IgnoreVersionMismatch: 1.26.65 asks for a
+# newer Gaming Services than the engine reports. GameInput: where the game finds the redist (install_gameinput).
+# WineGDK RefreshToken: without the value the engine's XUser answers every sign-in with 0x80070002 ("Llama");
+# "xodus-xbl" (engine patch 0021) makes it take the user from xbox_signin()'s device.json and never refresh a
+# Microsoft token of its own. A constant, not a secret. WinHttp/SchannelTLS: Wine's WinHTTP stays on TLS 1.2, which
+# Microsoft's front doors accept (as BedrockOnLinux writes them).
+REG = r"""REGEDIT4
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\OEM]
+"ConsoleMode"=dword:00000008
+
+[HKEY_LOCAL_MACHINE\Software\Wine\WineGDK]
+"RefreshToken"="xodus-xbl"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp]
+"DefaultSecureProtocols"=dword:00000a00
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\SchannelTLS\Protocols\TLS 1.3\Client]
+"DisabledByDefault"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\GamingServices]
+"IgnoreVersionMismatch"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\GameInput]
+"RedistDir"="C:\\Program Files\\Microsoft GameInput\\x64"
+
+[HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\GameInput]
+"RedistDir"="C:\\Program Files\\Microsoft GameInput\\x64"
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\GameInputRedistService]
+"DisplayName"="GameInput Redist Service"
+"ImagePath"="C:\\Program Files\\Microsoft GameInput\\x64\\GameInputRedistService.exe"
+"ObjectName"="LocalSystem"
+"ErrorControl"=dword:00000000
+"Start"=dword:00000003
+"Type"=dword:00000010
+"""
+REG_STAMP = hashlib.sha256(REG.encode()).hexdigest()[:16]  # in .lumen-ready: a prefix with an older REG gets it again
+
+
+def prefix_current():
+    try:
+        return (PREFIX / ".lumen-ready").read_text().strip() == REG_STAMP
+    except OSError:
+        return False
+
+
+def prefix_ready():
+    try:
+        return (PREFIX / "drive_c/windows/system32").is_dir() and all(
+            (PREFIX / n).read_bytes()[:22] == b"WINE REGISTRY Version " for n in ("system.reg", "user.reg"))
+    except OSError:
+        return False
+
+
+def make_prefix(log):
+    """New prefix: wineboot, then REG. A prefix from an older helper only gets the current REG (its worlds stay)."""
+    progress("prefix")
+    sys32 = PREFIX / "drive_c/windows/system32"
+    env = umu_env()
+    for k in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"):  # setup helpers must not open a window or a GPU
+        env.pop(k, None)
+    env["SDL_VIDEODRIVER"] = "dummy"
+    env["WINEDLLOVERRIDES"] = "cryptbase=n,b;winevulkan=;dxgi=;d3d11=;d3d12="
+
+    def wine(*args):  # the first run also lets umu fetch the Steam Linux Runtime (~900 MB)
+        try:
+            return subprocess.run([sys.executable, str(UMU_RUN), *args], env=env, stdout=log, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, timeout=1800, preexec_fn=die_with_parent).returncode
+        except subprocess.TimeoutExpired:
+            return "timeout"
+
+    for attempt in (1, 2):
+        if prefix_ready():
+            break
+        # Without a cryptbase.dll file advapi32's RtlGenRandom forward stays unresolved and every Wine service
+        # aborts; the engine's own copy is enough (BedrockOnLinux #144). Seeded again in case wineboot replaced it.
+        sys32.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ENGINE / "files/lib/wine/x86_64-windows/cryptbase.dll", sys32 / "cryptbase.dll")
+        rc = wine("wineboot", "-u")
+        if rc == 0 and prefix_ready():
+            shutil.copyfile(ENGINE / "files/lib/wine/x86_64-windows/cryptbase.dll", sys32 / "cryptbase.dll")
+            break
+    else:
+        raise Fail("ERR_ENGINE_INSTALL_FAILED", "Setting up the Wine prefix failed.",
+                   f"wineboot: {rc}, see {LOGS / 'engine-install.log'}")
+    reg = PREFIX / "lumen.reg"
+    reg.write_text(REG.replace("\n", "\r\n"))
+    rc = wine("regedit", "/S", winpath(reg))
+    if rc != 0:
+        raise Fail("ERR_ENGINE_INSTALL_FAILED", "Setting up the Wine prefix failed.", f"regedit: {rc}")
+    (PREFIX / ".lumen-ready").write_text(REG_STAMP + "\n")
+
+
+# ---------------------------------------------------------------- GameInput redist (in-game mouse)
+
+def msi_cab(msi):
+    """The cabinet stream of an MSI (OLE compound file), else None."""
+    if msi[:8] != bytes.fromhex("d0cf11e0a1b11ae1"):
+        raise ValueError("not an MSI file")
+    ss = 1 << struct.unpack_from("<H", msi, 0x1E)[0]
+    nfat, dir0 = struct.unpack_from("<I", msi, 0x2C)[0], struct.unpack_from("<I", msi, 0x30)[0]
+    cutoff, (dnext, dleft) = struct.unpack_from("<I", msi, 0x38)[0], struct.unpack_from("<II", msi, 0x44)
+    sector = lambda n: msi[(n + 1) * ss:(n + 2) * ss]  # noqa: E731
+    difat = list(struct.unpack_from("<109I", msi, 0x4C))
+    while dleft and dnext < 0xFFFFFFFA:
+        s = sector(dnext)
+        difat += struct.unpack_from(f"<{ss // 4 - 1}I", s)
+        dnext, dleft = struct.unpack_from("<I", s, ss - 4)[0], dleft - 1
+    fat = []
+    for n in difat[:nfat]:
+        fat += struct.unpack(f"<{ss // 4}I", sector(n))
+
+    def chain(n):
+        out = bytearray()
+        for _ in range(len(fat)):  # bounded: a looping chain in a damaged file cannot hang
+            if n >= 0xFFFFFFFA or n >= len(fat):
+                break
+            out += sector(n)
+            n = fat[n]
+        return bytes(out)
+
+    dirs = chain(dir0)
+    for o in range(0, len(dirs) - 127, 128):
+        start, size = struct.unpack_from("<II", dirs, o + 0x74)
+        if dirs[o + 0x42] == 2 and size >= cutoff:
+            data = chain(start)[:size]
+            if data[:4] == b"MSCF":
+                return data
+    return None
+
+
+def cab_files(cab):
+    """Contents of every file in a single-part MSZIP cabinet."""
+    coff_files = struct.unpack_from("<I", cab, 16)[0]
+    nfolders, nfiles, flags = struct.unpack_from("<HHH", cab, 26)
+    if flags & 3:
+        raise ValueError("multi-part cabinet")
+    pos, res_folder, res_data = 36, 0, 0
+    if flags & 4:
+        res_header, res_folder, res_data = struct.unpack_from("<HBB", cab, 36)
+        pos = 40 + res_header
+    folders = []
+    for _ in range(nfolders):
+        start, nblocks, comp = struct.unpack_from("<IHH", cab, pos)
+        pos += 8 + res_folder
+        if comp & 0xF != 1:
+            raise ValueError("not MSZIP")
+        out, p = bytearray(), start
+        for _ in range(nblocks):  # each block is raw deflate preceded by "CK", with the last 32 KiB as dictionary
+            clen = struct.unpack_from("<H", cab, p + 4)[0]
+            p += 8 + res_data
+            if cab[p:p + 2] != b"CK":
+                raise ValueError("bad MSZIP block")
+            d = zlib.decompressobj(-15, zdict=bytes(out[-32768:]))
+            out += d.decompress(cab[p + 2:p + clen]) + d.flush()
+            p += clen
+        folders.append(bytes(out))
+    files, pos = [], coff_files
+    for _ in range(nfiles):
+        size, off, folder = struct.unpack_from("<IIH", cab, pos)
+        pos = cab.index(b"\0", pos + 16) + 1
+        files.append(folders[folder][off:off + size])
+    return files
+
+
+def pe_kind(data):
+    if data[:2] != b"MZ" or len(data) < 0x40:
+        return None
+    e = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[e:e + 4] != b"PE\0\0":
+        return None
+    return "dll" if struct.unpack_from("<H", data, e + 22)[0] & 0x2000 else "exe"
+
+
+def install_gameinput(game, log):
+    """The native GameInput redist from the game's own MSI: Wine's builtin gameinput has no mouse in the game.
+    The MSI's file names are not reliable, so files are told apart by kind and size rank (largest dll = the redist),
+    giving the layout the working test rig prefix has."""
+    if (GAMEINPUT / "x64" / "GameInputRedist.dll").is_file():
+        return
+    msi = game / "Installers" / "GameInputRedist.msi"
+    try:
+        files = cab_files(msi_cab(msi.read_bytes()) or b"")
+        dlls = sorted((f for f in files if pe_kind(f) == "dll"), key=len, reverse=True)
+        exes = sorted((f for f in files if pe_kind(f) == "exe"), key=len, reverse=True)
+        if len(dlls) < 3 or len(exes) < 2:
+            raise ValueError(f"unexpected payload: {len(dlls)} dlls, {len(exes)} exes")
+    except (OSError, ValueError, struct.error, zlib.error) as e:
+        log.write(f"GameInput redist not installed ({e}): the in-game mouse may not work\n")
+        return
+    progress("gameinput")
+    for sub in ("x64", "x86"):
+        (GAMEINPUT / sub).mkdir(parents=True, exist_ok=True)
+    (GAMEINPUT / "x86" / "GameInputRedist.dll").write_bytes(dlls[2])
+    (GAMEINPUT / "x64" / "GameInputBridge.dll").write_bytes(dlls[1])
+    (GAMEINPUT / "x64" / "GameInputRawInputProxy.exe").write_bytes(exes[1])
+    (GAMEINPUT / "x64" / "GameInputRedistService.exe").write_bytes(exes[0])
+    (PREFIX / "drive_c/windows/system32/GameInputRedist.dll").write_bytes(dlls[0])
+    (GAMEINPUT / "x64" / "GameInputRedist.dll").write_bytes(dlls[0])  # last: its presence means "done"
+
+
+# ---------------------------------------------------------------- saved Microsoft accounts
+# accounts/<n>/ = xodus-home/ (that account's xodus-cli keyring), device.json (its Xbox tokens), account.json (name and
+# xuid, not secret); accounts/active names the one in use. Layout and reasons: README "Saved accounts". A keyring is
+# only deleted by logout: losing one makes the next sign-in register another store device (max. 10 per account).
+
+def account_ids():
+    try:
+        return sorted((d.name for d in ACCOUNTS.iterdir() if d.name.isdigit() and (d / "xodus-home").is_dir()), key=int)
+    except OSError:
+        return []
+
+
+def account_info(folder):
+    try:
+        info = json.loads((folder / "account.json").read_text())
+        return info if isinstance(info, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def account_name(acc):
+    name = account_info(ACCOUNTS / acc).get("name")
+    return name if isinstance(name, str) and name else f"Account {acc}"
+
+
+def write_small(path, text):  # not secret; replaced in one step
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def remember(folder, p):
+    """The gamertag (display name) and xuid (to find a second login of the same account) from Xbox sign-in fields."""
+    info = account_info(folder)
+    new = {k: p[f] if isinstance(p.get(f), str) and p[f] else info.get(k, "")
+           for k, f in (("name", "xbl_gamertag"), ("xuid", "xbl_xuid"))}
+    if new != {k: info.get(k, "") for k in new}:
+        write_small(folder / "account.json", json.dumps(new))
+
+
+def next_id():
+    return str(max([int(d.name) for d in ACCOUNTS.iterdir() if d.name.isdigit()] or [0]) + 1)
+
+
+def use_account(acc):
+    global ACTIVE, XHOME, KEYRING, DEVICE_JSON
+    folder = acc if isinstance(acc, Path) else ACCOUNTS / acc if acc else None
+    ACTIVE = acc if isinstance(acc, str) else None
+    XHOME = folder / "xodus-home" if folder else None
+    KEYRING = XHOME / ".xodus-keyring.ron" if folder else None
+    DEVICE_JSON = folder / "device.json" if folder else None
+
+
+def set_active(acc):
+    if acc:
+        write_small(ACCOUNTS / "active", acc)
+    else:
+        (ACCOUNTS / "active").unlink(missing_ok=True)
+    use_account(acc)
+
+
+def load_accounts():
+    """Moves the single sign-in of older helpers (xodus-home/, xbox/device.json) into accounts/<n>/ (renames only),
+    then makes the saved active account (or the oldest one) the one in use."""
+    old = DATA / "xodus-home"
+    if (old / ".xodus-keyring.ron").is_file():
+        ACCOUNTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder = ACCOUNTS / next_id()
+        folder.mkdir(mode=0o700)
+        os.replace(old, folder / "xodus-home")  # first: from here on the sign-in is the account's
+        if (XBOX / "device.json").is_file():
+            os.replace(XBOX / "device.json", folder / "device.json")
+            try:
+                remember(folder, json.loads((folder / "device.json").read_text()))
+            except (OSError, ValueError, AttributeError):
+                pass
+    ids = account_ids()
+    try:
+        acc = (ACCOUNTS / "active").read_text().strip()
+    except OSError:
+        acc = ""
+    acc = acc if acc in ids else (ids[0] if ids else None)
+    if acc and not (ACCOUNTS / "active").is_file():
+        write_small(ACCOUNTS / "active", acc)
+    use_account(acc)
+
+
+# ---------------------------------------------------------------- xodus-cli
+
+def xodus_env(base=None):
+    """xodus-cli keeps its sign-in in $HOME/.xodus-keyring.ron and its webview state in the XDG dirs: give it a home
+    of its own. A lost keyring is worse than a sign-out: the next sign-in registers a new store device (max. 10)."""
+    env = dict(os.environ if base is None else base)
+    env.pop("XODUS_LOG", None)  # at trace level it logs decrypted token exchanges
+    XHOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if KEYRING.exists():
+        KEYRING.chmod(0o600)
+    env["LUMEN_WINGAME_RESTORE"] = json.dumps({k: env.get(k) for k in
+                                               ("HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")})
+    env["LUMEN_WINGAME_DIR"] = str(DATA)  # stage 2 runs with xodus' HOME and would look for the data under it
+    env.update(HOME=str(XHOME), XDG_DATA_HOME=str(XHOME / ".local/share"), XDG_CACHE_HOME=str(XHOME / ".cache"),
+               XDG_STATE_HOME=str(XHOME / ".local/state"))
+    return env
+
+
+def need_xodus():
+    if not XODUS.is_file():
+        raise Fail("ERR_ENGINE_MISSING", "The Windows game engine is not installed yet.", f"{XODUS} missing")
+
+
+def stream(url, dest, log):
+    """xodus-cli streaming under a pty (indicatif draws no bars otherwise). Returns (exit code, text it printed)."""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))  # unsized pty = MiB of padding
+    env = xodus_env()
+    if env.get("TERM", "dumb") in ("", "dumb", "unknown"):
+        env["TERM"] = "xterm-256color"
+    proc = subprocess.Popen([str(XODUS), "streaming", url, str(dest)], stdin=slave, stdout=slave, stderr=slave,
+                            env=env, close_fds=True, preexec_fn=die_with_parent)
+    os.close(slave)
+    buf, text = "", []
+
+    def line(s):
+        s = ANSI.sub("", s).replace("\0", "")
+        for m in FRAME.finditer(s):
+            if m.group(1).strip().lower() in ("downloading", "initializing"):
+                total = int(float(m.group(4)) * UNITS.get(m.group(5), 1))
+                progress("download", min(int(float(m.group(2)) * UNITS.get(m.group(3), 1)), total), total)
+        s = FRAME.sub(" ", s).strip()
+        if s:
+            log.write(s + "\n")
+            text.append(s)
+            del text[:-200]
+
+    while True:
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:  # EIO: the child side is closed
+            chunk = b""
+        if not chunk:
+            break
+        parts = re.split(r"[\r\n]", buf + chunk.decode(errors="replace"))
+        buf = parts.pop()
+        for p in parts:
+            line(p)
+    line(buf)
+    os.close(master)
+    return proc.wait(), "\n".join(text)
+
+
+# ---------------------------------------------------------------- Xbox Live sign-in for the game (engine pre-auth)
+# Design and sources: mcbe-qol/docs/win/xbox-signin-linux.md. xodus-cli turns the saved Microsoft sign-in into two
+# RPS tickets; the Xbox tokens are then fetched here on the host (Wine's TLS gets reset by Microsoft's auth hosts) and
+# handed to the engine as device.json. Field names: WineGDK XUser.c LoadDefaultUser / DeviceAuth.c. Nothing of a
+# token ever reaches a log: only step names, HTTP status and the numeric XErr.
+
+XBOX = DATA / "xbox"  # 0700: device.json (all tokens), device-key.json (this PC's P-256 key for Xbox Live)
+XBL_BASE = os.environ.get("LUMEN_WINGAME_XBL_BASE")  # tests: http://127.0.0.1:<port>, the host becomes a path part
+APP_ID = "0000000040159362"  # Minecraft for Windows' MSAAppId, used when MicrosoftGame.Config names none
+RPS = {"xbl": "http://xboxlive.com", "sisu": "https://b980a380.minecraft.playfabapi.com/",  # device.json prefixes
+       "mp": "https://multiplayer.minecraft.net/", "realms": "https://pocket.realms.minecraft.net/",
+       "lic": "http://licensing.xboxlive.com"}
+RP_NAMES = {"xbl": "profile", "sisu": "playfab", "mp": "multiplayer", "realms": "realms", "lic": "licensing"}
+REQUIRED_RPS = ("xbl", "sisu", "mp", "realms")  # lic = in-game Marketplace only
+KEEP_FOR = 3 * 3600  # a saved session is reused only with this much left on every token: the engine cannot renew one
+MIN_LEFT = 600  # fresh tokens shorter than this are not handed over at all
+
+P256_P = 2**256 - 2**224 + 2**192 + 2**96 - 1
+P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P256_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+          0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+
+
+class XblError(Exception):
+    """A failed sign-in step; its text is a step name plus a status, never anything the server sent."""
+
+
+def p256_add(a, b):
+    if a is None or b is None:
+        return a or b
+    (x1, y1), (x2, y2) = a, b
+    if x1 == x2 and (y1 + y2) % P256_P == 0:
+        return None
+    m = (3 * x1 * x1 - 3) * pow(2 * y1, -1, P256_P) if a == b else (y2 - y1) * pow(x2 - x1, -1, P256_P)
+    x3 = (m * m - x1 - x2) % P256_P
+    return x3, (m * (x1 - x3) - y1) % P256_P
+
+
+def p256_mul(k, point=P256_G):
+    out = None
+    for bit in bin(k)[2:]:
+        out = p256_add(out, out)
+        if bit == "1":
+            out = p256_add(out, point)
+    return out
+
+
+def es256(d, msg):
+    """Raw r||s ECDSA P-256 / SHA-256 signature with a CSPRNG nonce. shortcut: plain double-and-add, not constant
+    time; only someone timing this process could learn from that, and they could read the key file anyway. Upgrade
+    if a key ever signs where others can measure."""
+    z = int.from_bytes(hashlib.sha256(msg).digest(), "big")
+    while True:
+        k = secrets.randbelow(P256_N - 1) + 1
+        r = p256_mul(k)[0] % P256_N
+        s = pow(k, -1, P256_N) * (z + r * d) % P256_N
+        if r and s:
+            return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def write_private(path, data):
+    """0600 file in a 0700 folder, replaced in one step so the engine never reads half of it."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def device_key():
+    """(device id, private scalar) Xbox Live knows this PC by. Kept for good: a new key is a new device to Xbox."""
+    f = XBOX / "device-key.json"
+    try:
+        k = json.loads(f.read_text())
+        d = int(k["d"], 16)
+        if 0 < d < P256_N and re.fullmatch(r"\{[0-9a-f-]{36}\}", k["id"]):
+            return k["id"], d
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    dev, d = "{" + str(uuid.uuid4()) + "}", secrets.randbelow(P256_N - 1) + 1
+    write_private(f, json.dumps({"id": dev, "d": format(d, "064x")}).encode())
+    return dev, d
+
+
+def b64url(b):
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def xbl_signature(d, path, body, now=None):
+    """Xbox Live "Signature" header: base64(ver 1 | FILETIME | r | s) over ver\\0ts\\0POST\\0path\\0auth\\0body\\0."""
+    head = struct.pack(">IQ", 1, int(((time.time() if now is None else now) + 11644473600) * 10**7))
+    msg = head[:4] + b"\0" + head[4:] + b"\0POST\0" + path.encode() + b"\0\0" + body + b"\0"
+    return base64.b64encode(head + es256(d, msg)).decode()
+
+
+def xbl_post(step, url, payload, d):
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    u = urllib.parse.urlparse(url)
+    req = urllib.request.Request(f"{XBL_BASE}/{u.hostname}{u.path}" if XBL_BASE else url, data=body, method="POST",
+                                 headers={"User-Agent": "XAL Xbox Live Game (Windows; SDK; 1.0.0.0)",
+                                          "Content-Type": "application/json", "x-xbl-contract-version": "1",
+                                          "Signature": xbl_signature(d, u.path, body)})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            answer = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            x = json.loads(e.read(4096) or b"{}").get("XErr")
+            xerr = f", XErr 0x{int(x):08X}" if x is not None else ""
+        except (ValueError, TypeError, AttributeError, OSError):
+            xerr = ""
+        raise XblError(f"{step}: HTTP {e.code}{xerr}")
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        raise XblError(f"{step}: no connection ({type(e).__name__})")
+    except ValueError:
+        raise XblError(f"{step}: unreadable answer")
+    if not isinstance(answer, dict):
+        raise XblError(f"{step}: unreadable answer")
+    return answer
+
+
+def attempt(*args):  # for the pool: a failure comes back as its XblError
+    try:
+        return xbl_post(*args)
+    except XblError as e:
+        return e
+
+
+def epoch(not_after):
+    """Seconds since 1970 of an Xbox NotAfter ("2026-12-05T22:00:00.1234567Z", seven digits), 0 if unreadable."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(Z|[+-]\d\d:\d\d)?", str(not_after or "").strip())
+    try:
+        t = datetime.datetime.fromisoformat(m[1] + ("+00:00" if m[2] in (None, "Z") else m[2]))
+    except (TypeError, ValueError):
+        return 0
+    return int(t.timestamp())
+
+
+def expiry_field(token_field):
+    return {"device_token": "device_token_expiry", "user_token": "user_token_expiry",
+            "xbl_token": "xbl_token_expiry"}.get(token_field, token_field.replace("_token", "_expiry"))
+
+
+def preauth_problems(p, until):
+    """What keeps device.json from being handed over: a missing or non-string field (the engine reads every field as
+    a string and silently signs nobody in otherwise) or a token running out before `until`."""
+    tokens = ["device_token", "user_token"] + [f"{n}_token" for n in REQUIRED_RPS]
+    need = ["ecc_private_blob_b64", "xbl_xuid", "xbl_uhs"] + tokens + \
+        [f"{n}_{f}" for n in REQUIRED_RPS if n != "xbl" for f in ("uhs", "rp")]
+    out = [f"missing {k}" for k in need if not (isinstance(p.get(k), str) and p[k])]
+    return out + [f"{k} runs out" for k in tokens if k in p and epoch(p.get(expiry_field(k))) <= until]
+
+
+def shortest(p):
+    return min(epoch(p.get(expiry_field(k))) for k in ["user_token"] + [f"{n}_token" for n in REQUIRED_RPS])
+
+
+def msa_app_id(game):
+    for name in ("MicrosoftGame.Config", "MicrosoftGame.config"):
+        try:
+            raw = (game / name).read_bytes()
+        except OSError:
+            continue
+        text = raw.decode("utf-16", "replace") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8", "replace")
+        if m := re.search(r"<MSAAppId>\s*([0-9A-Fa-f]{16})\s*</MSAAppId>", text):
+            return m[1].lower()
+    return APP_ID
+
+
+def xbl_tickets(app_id):
+    """(user ticket, device ticket) from the saved Microsoft sign-in. Its stdout is the tickets: never logged."""
+    try:
+        r = subprocess.run([str(XODUS), "xbl-ticket", "--client-id", app_id], env=xodus_env(), stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=60, preexec_fn=lambda: (os.umask(0o077), die_with_parent()))
+    except subprocess.TimeoutExpired:
+        raise XblError("xodus-cli xbl-ticket: no answer within 60 s")
+    finally:
+        if KEYRING.exists():
+            KEYRING.chmod(0o600)  # it may have saved a renewed session, written 0644
+    if r.returncode != 0:
+        known = classify(r.stderr.decode(errors="replace"))
+        raise XblError(f"xodus-cli xbl-ticket: {known[0] if known else f'exit {r.returncode}'}")
+    try:
+        t = json.loads(r.stdout)
+        if isinstance(t["user_token"], str) and t["user_token"] and isinstance(t["device_rps"], str) and t["device_rps"]:
+            return t["user_token"], t["device_rps"]
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise XblError("xodus-cli xbl-ticket: unreadable answer")
+
+
+def xbl_chain(app_id):
+    """The whole Xbox Live sign-in as device.json fields. Raises XblError naming the step that failed."""
+    user_ticket, device_ticket = xbl_tickets(app_id)
+    dev_id, d = device_key()
+    x, y = (c.to_bytes(32, "big") for c in p256_mul(d))
+    proof = {"alg": "ES256", "crv": "P-256", "kty": "EC", "use": "sig", "x": b64url(x), "y": b64url(y)}
+    dev = xbl_post("device.auth", "https://device.auth.xboxlive.com/device/authenticate", {
+        "RelyingParty": "http://auth.xboxlive.com", "TokenType": "JWT",
+        "Properties": {"AuthMethod": "RPS", "SiteName": "user.auth.xboxlive.com", "RpsTicket": "d=" + device_ticket,
+                       "DeviceType": "Win32", "Version": "10.0.22631", "ProofKey": proof}}, d)
+    if not dev.get("Token"):
+        raise XblError("device.auth: no token in the answer")
+    with concurrent.futures.ThreadPoolExecutor(len(RPS) + 1) as pool:  # independent requests: as slow as the slowest
+        user = pool.submit(attempt, "user.auth", "https://user.auth.xboxlive.com/user/authenticate", {
+            "RelyingParty": "http://auth.xboxlive.com", "TokenType": "JWT",
+            "Properties": {"AuthMethod": "RPS", "SiteName": "user.auth.xboxlive.com", "RpsTicket": "t=" + user_ticket}}, d)
+        sisu = {n: pool.submit(attempt, f"sisu {RP_NAMES[n]}", "https://sisu.xboxlive.com/authorize", {
+            "AccessToken": "t=" + user_ticket, "AppId": app_id, "deviceToken": dev["Token"], "Sandbox": "RETAIL",
+            "UseModernGamertag": True, "SiteName": "user.auth.xboxlive.com", "RelyingParty": rp,
+            "OfferTermsAcceptance": True, "AcceptOffers": True, "ProofKey": proof}, d) for n, rp in RPS.items()}
+        user, sisu = user.result(), {n: f.result() for n, f in sisu.items()}
+    if isinstance(user, XblError) or not user.get("Token"):  # SISU hands out the same user token
+        user = next((s["UserToken"] for s in sisu.values() if isinstance(s, dict) and
+                     isinstance(s.get("UserToken"), dict) and s["UserToken"].get("Token")), user)
+    if isinstance(user, XblError):
+        raise user
+    if not user.get("Token"):
+        raise XblError("user.auth: no token in the answer")
+    auth, why = {}, {}
+    for n, rp in RPS.items():
+        a = sisu[n].get("AuthorizationToken") if isinstance(sisu[n], dict) else None
+        if isinstance(a, dict) and a.get("Token"):
+            auth[n] = a
+            continue
+        why[n] = str(sisu[n]) if isinstance(sisu[n], XblError) else f"sisu {RP_NAMES[n]}: no token in the answer"
+        # SISU refuses some accounts that XSTS serves (BedrockOnLinux #149): device-bound first, then user only
+        for props in ({"DeviceToken": dev["Token"], "ProofKey": proof}, {}):
+            a = attempt(f"xsts {RP_NAMES[n]}", "https://xsts.auth.xboxlive.com/xsts/authorize", {
+                "RelyingParty": rp, "TokenType": "JWT",
+                "Properties": {"SandboxId": "RETAIL", "UserTokens": [user["Token"]], **props}}, d)
+            if isinstance(a, dict) and a.get("Token"):
+                auth[n] = a
+                break
+            why[n] += f"; {a}" if isinstance(a, XblError) else ""
+    if missing := [n for n in REQUIRED_RPS if n not in auth]:
+        raise XblError(why[missing[0]])
+    blob = bytes.fromhex("4543533220000000") + x + y + d.to_bytes(32, "big")  # BCRYPT_ECCPRIVATE_BLOB, P-256
+    out = {"app_id": app_id, "device_id": dev_id, "ecc_private_blob_b64": base64.b64encode(blob).decode(),
+           "device_token": dev["Token"], "device_token_expiry": str(dev.get("NotAfter", "")),
+           "user_token": user["Token"], "user_token_expiry": str(user.get("NotAfter", "")), "obtained": str(int(time.time()))}
+    for n, a in auth.items():
+        claims = ((a.get("DisplayClaims") or {}).get("xui") or [{}])[0]
+        out.update({f"{n}_token": a["Token"], f"{n}_rp": RPS[n], f"{n}_uhs": str(claims.get("uhs") or ""),
+                    expiry_field(f"{n}_token"): str(a.get("NotAfter", ""))})
+        if n == "xbl":
+            for claim, field in (("xid", "xuid"), ("gtg", "gamertag"), ("agg", "age_group"), ("mgt", "modern_gamertag"),
+                                 ("mgs", "modern_gamertag_suffix"), ("umg", "unique_modern_gamertag")):
+                if isinstance(claims.get(claim), (str, int)) and not isinstance(claims.get(claim), bool):
+                    out[f"xbl_{field}"] = str(claims[claim])
+            if "prv" in claims:  # present but empty or odd = no privileges (the engine then fails closed)
+                out["xbl_privileges"] = " ".join(re.findall(r"\b\d{1,10}\b", str(claims["prv"])))
+    for k in [k for k in out if k.endswith("_expiry")]:
+        out[k + "_epoch"] = str(epoch(out[k]))  # the engine reads decimal-string twins, it cannot parse ISO dates
+    return out
+
+
+def xbox_signin(game, log):
+    """Environment that hands a signed-in Xbox user to the engine, or {} so the game starts offline. Writes one
+    "xbox:" line to the game log either way."""
+    progress("xbox")
+    path, now, app_id = DEVICE_JSON, time.time(), msa_app_id(game)
+    try:
+        saved = json.loads(path.read_text())
+        if saved.get("app_id") == app_id and not preauth_problems(saved, now + KEEP_FOR):
+            log.write(f"xbox: reusing the saved sign-in; shortest token valid {(shortest(saved) - now) / 3600:.1f} h\n")
+            return {"WINEGDK_PREAUTH_DEVICE": winpath(path)}
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        p = xbl_chain(app_id)
+        if problems := preauth_problems(p, now + MIN_LEFT):
+            raise XblError("tokens: " + ", ".join(problems))
+        if t := os.environ.get("LUMEN_WINGAME_XBOX_TEST_EXPIRY"):  # test only, "mp:90,sisu:90": the engine sees these run out early
+            p.update({f"{n}_expiry_epoch": str(int(now) + int(s)) for n, s in (x.split(":") for x in t.split(","))})
+        data = json.dumps(p).encode()
+        if len(data) >= 64 * 1024:  # both engine readers ignore a bigger file
+            raise XblError("device.json: too large for the engine")
+        write_private(path, data)
+        remember(path.parent, p)
+    except XblError as e:
+        log.write(f"xbox: offline start, sign-in step failed: {e}\n")
+        return {}
+    except Exception as e:  # a bug must not keep the game from starting
+        log.write(f"xbox: offline start, sign-in failed: internal error ({type(e).__name__})\n")
+        return {}
+    got = ", ".join(RP_NAMES[n] for n in RPS if f"{n}_token" in p)
+    log.write(f"xbox: signed in ({got}); shortest token valid {(shortest(p) - now) / 3600:.1f} h\n")
+    return {"WINEGDK_PREAUTH_DEVICE": winpath(path)}
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status():
+    return {"data_dir": str(DATA), "engine_ready": engine_ready(), "signed_in": signed_in(),
+            "installed": installed_versions(), "running": find_game() is not None,
+            "account": account_name(ACTIVE) if ACTIVE else "", "accounts": [account_name(a) for a in account_ids()]}
+
+
+def not_running():
+    if find_game():
+        raise Fail("ERR_GAME_ALREADY_RUNNING", "Minecraft is running. Close it first.")
+
+
+def cmd_engine_install():
+    if find_game():
+        raise Fail("ERR_GAME_ALREADY_RUNNING", "Minecraft is running. Close it first.")
+    for name in ("xodus", "umu", "engine"):
+        if pin_ok(name) or (name == "xodus" and "LUMEN_WINGAME_XODUS" in os.environ):
+            continue
+        place(name, unpack(name, fetch(name)))
+    if not prefix_current():
+        with log_file("engine-install") as log:
+            make_prefix(log)
+    return {"engine_ready": engine_ready()}
+
+
+def cmd_login():
+    """Signs in to a new folder whose keyring starts as a copy of the active one (or of the last signed-out one):
+    xodus-cli then replaces only the user and keeps this PC's store device. The Xbox sign-in right after names the
+    account; a second login of a saved account (same xuid) replaces that account's sign-in instead of adding one."""
+    need_xodus()
+    not_running()
+    progress("login")
+    ACCOUNTS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    seed = KEYRING if KEYRING else ACCOUNTS / ".device/xodus-home/.xodus-keyring.ron"
+    new = Path(tempfile.mkdtemp(prefix=".new-", dir=ACCOUNTS))
+    try:
+        (new / "xodus-home").mkdir(mode=0o700)
+        if seed.is_file():
+            shutil.copyfile(seed, new / "xodus-home/.xodus-keyring.ron")
+        use_account(new)
+        with log_file("login") as log:
+            start = log.tell()
+            rc = subprocess.run([str(XODUS), "login"], env=xodus_env(), stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT,
+                                preexec_fn=lambda: (os.umask(0o077), die_with_parent())).returncode
+        text = (LOGS / "login.log").read_bytes()[start:].decode(errors="replace")
+        if KEYRING.exists():
+            KEYRING.chmod(0o600)
+        if not (rc == 0 and signed_in()):
+            if re.search(r"didn'?t log in", text, re.I):
+                raise Fail("ERR_AUTH_CANCELLED", "The Microsoft sign-in window was closed before it finished.")
+            if "Failed to initialize GTK" in text:
+                raise Fail("ERR_NO_DISPLAY", "The Microsoft sign-in window could not open: no desktop display was found. "
+                           "Log out of the desktop and back in, then try again.", last_line(text))
+            if NO_NETWORK.search(text):
+                raise Fail("ERR_NO_NETWORK", "Microsoft could not be reached. Check the internet connection.",
+                           last_line(text))
+            raise Fail("ERR_AUTH_FAILED", "The Microsoft sign-in did not complete.", f"exit {rc}: {last_line(text)}")
+        installed_games = installed_versions()
+        with log_file("login") as log:
+            xbox_signin(GAMES / installed_games[0] if installed_games else new, log)
+        xuid = account_info(new).get("xuid")
+        same = next((a for a in account_ids() if xuid and account_info(ACCOUNTS / a).get("xuid") == xuid), None)
+        if same:
+            folder = ACCOUNTS / same
+            shutil.rmtree(folder / "xodus-home.replaced", ignore_errors=True)
+            os.replace(folder / "xodus-home", folder / "xodus-home.replaced")
+            os.replace(new / "xodus-home", folder / "xodus-home")
+            for f in ("device.json", "account.json"):
+                if (new / f).exists():
+                    os.replace(new / f, folder / f)
+            shutil.rmtree(new)
+            acc = same
+        else:
+            acc = next_id()
+            os.replace(new, ACCOUNTS / acc)
+    except BaseException:
+        shutil.rmtree(new, ignore_errors=True)  # a copy: the account it came from keeps its own keyring
+        raise
+    set_active(acc)
+    return {"signed_in": True, "account": account_name(acc)}
+
+
+def cmd_logout():
+    """Signs the active account out and removes it; the oldest remaining one becomes active. Its keyring, now without
+    the user, is kept as accounts/.device when there is none yet, so a later login reuses the store device."""
+    need_xodus()
+    not_running()
+    if ACTIVE:
+        with log_file("logout") as log:  # keeps the device registration (--device would give up a store device)
+            subprocess.run([str(XODUS), "logout"], env=xodus_env(), stdin=subprocess.DEVNULL, stdout=log,
+                           stderr=subprocess.STDOUT)
+        folder, seed = ACCOUNTS / ACTIVE, ACCOUNTS / ".device"
+        if not (seed / "xodus-home").is_dir():
+            seed.mkdir(mode=0o700, exist_ok=True)
+            os.replace(folder / "xodus-home", seed / "xodus-home")
+        shutil.rmtree(folder)
+        rest = account_ids()
+        set_active(rest[0] if rest else None)
+    return {"signed_in": signed_in(), "account": account_name(ACTIVE) if ACTIVE else ""}
+
+
+def cmd_switch(name):
+    not_running()
+    acc = next((a for a in account_ids() if account_name(a) == name), None)
+    if acc is None:
+        raise Fail("ERR_ACCOUNT_UNKNOWN", "This Microsoft account is not saved here.")
+    set_active(acc)
+    return {"signed_in": signed_in(), "account": name}
+
+
+def cmd_versions():
+    have = set(installed_versions())
+    return {"versions": [{"version": v, "installed": v in have}
+                         for v in sorted(catalogue(), key=version_key, reverse=True)]}
+
+
+def cmd_download(ver):
+    need_xodus()
+    if not signed_in():
+        raise Fail("ERR_AUTH_INTERACTION_REQUIRED", "Sign in with the Microsoft account that owns Minecraft for "
+                   "Windows first.")
+    if find_game():
+        raise Fail("ERR_GAME_ALREADY_RUNNING", "Minecraft is running. Close it first.")
+    urls = catalogue().get(ver)
+    if not urls:
+        raise Fail("ERR_VERSION_UNKNOWN", f"Minecraft {ver} is not in the list of versions.")
+    dest = GAMES / ver
+    dest.mkdir(parents=True, exist_ok=True)
+    failure = None
+    with log_file("download") as log:
+        for url in urls:  # mirrors: the same package on several Microsoft hosts
+            # xodus-cli resumes from a cache it finds; one without a finished build makes the delta look empty
+            for stale in list(dest.glob(".xodus-streaming-tmp*.msixvc")) + \
+                    ([dest / PACKAGE] if not (dest / EXE).is_file() else []):
+                stale.unlink(missing_ok=True)
+            log.write(f"-- {url}\n")
+            rc, text = stream(url, dest, log)
+            log.write(f"-- exit {rc}\n")
+            if rc == 0 and installed(dest):  # many failures exit 0 too, so only a complete folder counts
+                return {"version": ver, "path": str(dest)}
+            known = classify(text)
+            if known and known[0] != "ERR_NO_NETWORK":
+                raise Fail(*known, last_line(text))  # the account, the licence or the disk: another mirror won't help
+            failure = Fail(*(known or ("ERR_DOWNLOAD_FAILED", "The download failed. Check the internet connection "
+                                       "and the free disk space, then try again.")), last_line(text))
+    raise failure
+
+
+def game_env(preauth, gameinput_native):
+    env = umu_env()
+    for k in list(env):
+        if k == "WAYLAND_DISPLAY" or k.startswith("WINEGDK_"):  # only xbox_signin() decides what the engine gets
+            env.pop(k)
+    env.update(preauth)
+    if "WINEDEBUG" not in os.environ:  # the engine's "preauth: loaded ..." lines say it took the sign-in (no tokens)
+        env["WINEDEBUG"] = "-all,err+gdkc"
+    overrides = "cryptbase=n,b;vrclient=;vrclient_x64=;openvr_api=;wineopenxr=;amd_ags_x64="
+    if gameinput_native:  # the Microsoft redist does the game's input; Wine's builtin would steal an injected mouse
+        overrides += ";gameinput=d"
+    env.update(MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_SHOWUI="0",
+               MICROSOFT_WINDOWSAPPRUNTIME_BOOTSTRAP_INITIALIZE_FAILFAST="0",
+               MICROSOFT_WINDOWSAPPRUNTIME_DEPLOYMENT_INITIALIZE_ONERRORSHOWUI="0",
+               PROTON_ENABLE_WAYLAND="0", PROTON_PREFER_SDL="1", VKD3D_CONFIG="force_raw_va_cbv,nodxr",
+               VKD3D_SHADER_CACHE_PATH=str(DATA / "graphics-cache"), DXVK_SHADER_CACHE_PATH=str(DATA / "graphics-cache"))
+    if os.environ.get("LUMEN_WINGAME_RIG") == "1":  # test rig only: hidden X server without DRI3, sound off
+        overrides += ";winepulse.drv=d;winealsa.drv=d"
+        env.setdefault("MESA_VK_WSI_DEBUG", "sw")
+        env.setdefault("VKD3D_DISABLE_EXTENSIONS",  # that present path never reports a finished frame
+                       "VK_KHR_present_wait,VK_KHR_present_id,VK_KHR_present_wait2,VK_KHR_present_id2")
+    env["WINEDLLOVERRIDES"] = overrides
+    (DATA / "graphics-cache").mkdir(parents=True, exist_ok=True)
+    return env
+
+
+def inject(pid, injector, dll, log):
+    """lumen-inject.exe with the game's own environment and Wine build, inside the game's container if it has one
+    (same technique as mcbe-qol/tools/gdk_inject.sh)."""
+    env = proc_env(pid)
+    if env is None:
+        return False
+    env.pop("WINESERVERSOCKET", None)  # an fd number of the game process: connect by prefix instead
+    try:
+        wine = os.readlink(f"/proc/{pid}/exe").replace("-preloader", "")
+        enter = [] if os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt") else \
+            ["nsenter", "-t", str(pid), "-U", "-m", "--preserve-credentials"]
+        log.flush()
+        return subprocess.run(enter + [wine, winpath(injector), EXE, winpath(dll)], env=env, stdin=subprocess.DEVNULL,
+                              stdout=log, stderr=subprocess.STDOUT, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.write(f"inject: {e}\n")
+        return False
+
+
+def cmd_stop():
+    """The game and everything else in our prefix ends: the launcher's "forcibly close", also for a game it did not start."""
+    stop_prefix()
+    return {"running": find_game() is not None}
+
+
+def share_gamertag():
+    """lumen.dll's beta lock needs the Xbox gamertag, which it learns from the game's own sign-in; here Lumen is injected
+    after that sign-in, so the active account's name (from Microsoft at login) goes into lumen.dll's folder instead.
+    Read only under Wine (core/win_gamertag.hpp). A stale name from another account must not stay behind."""
+    path = PREFIX / "drive_c/users/steamuser/AppData/Local/Lumen/lumen_wingame_gamertag"
+    name = account_info(ACCOUNTS / ACTIVE).get("name") if ACTIVE else None
+    if isinstance(name, str) and name:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_small(path, name + "\n")
+    else:
+        path.unlink(missing_ok=True)
+
+
+def cmd_run(ver, dll, offline):
+    if not (pins_ready() and prefix_ready()):
+        raise Fail("ERR_ENGINE_MISSING", "The Windows game engine is not installed yet.")
+    game = GAMES / ver
+    if not (game / EXE).is_file():
+        raise Fail("ERR_VERSION_NOT_INSTALLED", f"Minecraft {ver} is not downloaded yet.")
+    if not installed(game):
+        raise Fail("ERR_PACKAGE_MISSING", f"Minecraft {ver} is incomplete (its encrypted package is missing). "
+                   "Download it again.", str(game / PACKAGE))
+    if not signed_in():
+        raise Fail("ERR_AUTH_INTERACTION_REQUIRED", "Sign in with the Microsoft account that owns Minecraft for "
+                   "Windows first.")
+    injector = None
+    if dll:
+        dll = Path(dll).resolve()
+        injector = dll.parent / "lumen-inject.exe"
+        if not (dll.is_file() and injector.is_file()):
+            raise Fail("ERR_DLL_MISSING", "lumen.dll or lumen-inject.exe is missing.", f"{dll}, {injector}")
+    if find_game():
+        raise Fail("ERR_GAME_ALREADY_RUNNING", "Minecraft is running. Close it first.")
+
+    def cancelled(*_):  # Cancel or the launcher closing while it starts: all of it stops, never a game without Lumen.
+        for s in quiet:  # os._exit: an exception here could be caught on the way (xbox_signin) and the start go on
+            signal.signal(s, signal.SIG_IGN)
+        stop_prefix()
+        report(Fail("ERR_CANCELLED", "Starting Minecraft was cancelled."))
+        os._exit(1)
+    quiet = {s: signal.signal(s, cancelled) for s in (signal.SIGTERM, signal.SIGINT)}  # until "running", see below
+    for old in STAGE_DIR.glob("lumen-wingame-*"):  # images of a start that died before Wine took them
+        old.unlink(missing_ok=True)
+    started = DATA / "run" / "started"
+    started.parent.mkdir(parents=True, exist_ok=True)
+    started.unlink(missing_ok=True)
+    if not prefix_current():  # a newer REG (e.g. the Xbox sign-in value) goes into the existing prefix first
+        with log_file("engine-install") as log:
+            make_prefix(log)
+    with log_file("game", "w") as log:
+        install_gameinput(game, log)
+        preauth = {} if offline else xbox_signin(game, log)
+        share_gamertag()
+        env = xodus_env(game_env(preauth, (GAMEINPUT / "x64" / "GameInputRedist.dll").is_file()))
+        env["LUMEN_WINGAME_STAGE2"] = str(started)
+        progress("licence")
+        log.flush()  # the child writes through the same file
+        proc = subprocess.Popen([str(XODUS), "run", str(game), str(SELF)], env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        while not started.exists() and proc.poll() is None:
+            time.sleep(0.2)
+        if not started.exists():
+            log.flush()
+            text = (LOGS / "game.log").read_text(errors="replace")
+            known = classify(text)
+            raise Fail(*(known or ("ERR_GAME_START_FAILED", "Minecraft could not be started.")), last_line(text))
+        progress("starting")
+        if injector:
+            progress("inject")
+            deadline = time.monotonic() + float(os.environ.get("LUMEN_WINGAME_INJECT_TIMEOUT") or 300)
+            # lumen-inject.exe finds the game by its window, so it fails until that exists
+            while not ((pid := find_game()) and inject(pid, injector, dll, log)):
+                if proc.poll() is not None:
+                    log.flush()
+                    raise Fail("ERR_GAME_START_FAILED", "Minecraft closed before Lumen could be loaded.",
+                               last_line((LOGS / "game.log").read_text(errors="replace")))
+                if time.monotonic() > deadline:
+                    stop_prefix()
+                    proc.wait()
+                    raise Fail("ERR_INJECT_FAILED", "Lumen could not be loaded into Minecraft, so the game was "
+                               "closed.", f"see {LOGS / 'game.log'}")
+                time.sleep(2)
+        progress("running")
+        # from here a killed helper (a crashed launcher; in the Flatpak PR_SET_PDEATHSIG sends SIGTERM) leaves the
+        # player's game alone; a deliberate close is the `stop` command
+        for s, old in quiet.items():
+            signal.signal(s, old)
+        return {"exit_code": proc.wait()}
+
+
+def stage2():
+    """Run by `xodus-cli run` as its "wine": WINE_DLL_FILE_MAP = "fd:NT path|..." of decrypted images in memfds.
+    The Steam runtime container cannot see our fds, so each becomes a 0600 file in /dev/shm (RAM) that the engine's
+    loader maps and unlinks at once; then umu starts the game."""
+    staged, target = [], None
+    for entry in os.environ["WINE_DLL_FILE_MAP"].split("|"):
+        fd, _, nt = entry.partition(":")
+        if not (fd.isdigit() and nt):
+            continue
+        handle, path = tempfile.mkstemp(prefix="lumen-wingame-", dir=STAGE_DIR)
+        os.lseek(int(fd), 0, os.SEEK_SET)
+        with open(int(fd), "rb", closefd=False) as src, os.fdopen(handle, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1 << 22)
+        if nt.rsplit("\\", 1)[-1].lower() == EXE.lower():
+            target = nt
+            raise_stack_reserve(path)
+        staged.append(f"{path}:{nt}")
+    target = target or (sys.argv[1] if len(sys.argv) > 1 else None)
+    if not target:
+        sys.exit(f"xodus-cli passed no {EXE}")
+    for k, v in json.loads(os.environ.pop("LUMEN_WINGAME_RESTORE", "{}")).items():  # the game gets the real HOME
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    os.environ["WINE_DLL_FILE_MAP"] = "|".join(staged)
+    Path(os.environ.pop("LUMEN_WINGAME_STAGE2")).write_text(str(os.getpid()))
+    os.execv(sys.executable, [sys.executable, str(UMU_RUN), target])
+
+
+def raise_stack_reserve(path):
+    """16 MiB stack reserve: the settings and pause screens overflow the shipped 1 MiB under Wine."""
+    with open(path, "r+b") as f:
+        h = f.read(0x400)
+        if len(h) < 0x40 or h[:2] != b"MZ":
+            return
+        e = struct.unpack_from("<I", h, 0x3C)[0]
+        o = e + 24 + 72
+        if o + 8 <= len(h) and struct.unpack_from("<H", h, e + 24)[0] == 0x20B and \
+                struct.unpack_from("<Q", h, o)[0] < 1 << 24:
+            f.seek(o)
+            f.write(struct.pack("<Q", 1 << 24))
+
+
+def dispatch(args):
+    usage = Fail("ERR_USAGE", "usage: lumen-wingame [--json] status | engine-install | login | logout | "
+                 "switch <account name> | versions | download <version> | run <version> [--dll <path>] [--offline] | stop")
+    cmd, rest = (args[0], args[1:]) if args else ("", [])
+    load_accounts()
+    if cmd == "switch" and len(rest) == 1:
+        return cmd_switch(rest[0])
+    simple = {"status": cmd_status, "engine-install": cmd_engine_install, "login": cmd_login, "logout": cmd_logout,
+              "versions": cmd_versions, "stop": cmd_stop}
+    if cmd in simple and not rest:
+        return simple[cmd]()
+    if cmd in ("download", "run") and rest and VERSION_RE.fullmatch(rest[0]):
+        ver, opts = rest[0], rest[1:]
+        if cmd == "download" and not opts:
+            return cmd_download(ver)
+        if cmd == "run":
+            dll, offline = None, False
+            while opts:
+                if opts[0] == "--offline":
+                    offline, opts = True, opts[1:]
+                elif opts[0] == "--dll" and len(opts) > 1 and dll is None:
+                    dll, opts = opts[1], opts[2:]
+                else:
+                    raise usage
+            return cmd_run(ver, dll, offline)
+    raise usage
+
+
+def report(err):  # the one error line (README)
+    if JSON:
+        print(json.dumps({"error": {"code": err.code, "message": err.message, "detail": err.detail}}),
+              file=sys.stderr, flush=True)
+    else:
+        print(f"error: {err.message} [{err.code}]" + (f"\ndetail: {err.detail}" if err.detail else ""), file=sys.stderr,
+              flush=True)
+
+
+def session_display():
+    """Started through flatpak-spawn --host the helper gets flatpak-session-helper's environment, frozen when that service
+    started; if that was before the desktop exported its display, the sign-in window and the game had none ("Failed to
+    initialize GTK"). Then take the display from the user session as it is now, else from the sockets that exist."""
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        return
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "XAUTHORITY") and v:
+            os.environ.setdefault(k, v)
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        sockets = sorted(p.name for p in Path(run).glob("wayland-*") if not p.name.endswith(".lock"))
+        if sockets:
+            os.environ["WAYLAND_DISPLAY"] = sockets[0]
+    if not os.environ.get("DISPLAY"):
+        xs = sorted(p.name for p in Path("/tmp/.X11-unix").glob("X*") if p.name[1:].isdigit())
+        if xs:
+            os.environ["DISPLAY"] = ":" + xs[0][1:]
+
+
+def main(argv):
+    global JSON
+    if not os.environ.get("LUMEN_WINGAME_STAGE2"):  # stage 2 keeps the env stage 1 built (no WAYLAND_DISPLAY for the game)
+        session_display()
+    if os.environ.get("LUMEN_WINGAME_STAGE2") and "WINE_DLL_FILE_MAP" in os.environ:
+        stage2()
+    JSON = "--json" in argv
+    try:
+        result = dispatch([a for a in argv if a != "--json"])
+    except Fail as e:
+        err = e
+    except Exception as e:  # a bug must still end in one error line the launcher can read
+        err = Fail("ERR_INTERNAL", "Something went wrong in lumen-wingame.", f"{type(e).__name__}: {e}")
+    else:
+        print(json.dumps(result) if JSON else json.dumps(result, indent=1), flush=True)
+        return 0
+    report(err)
+    return 2 if err.code == "ERR_USAGE" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
