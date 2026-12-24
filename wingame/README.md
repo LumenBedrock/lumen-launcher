@@ -223,7 +223,7 @@ and `engine-install` (or the next `run`) imports `REG` again into the existing p
 | `LUMEN_WINGAME_XODUS` | use this xodus-cli binary instead of the pinned one (tests, rig) |
 | `LUMEN_WINGAME_INDEX_URL` | version list URL (tests) |
 | `LUMEN_WINGAME_RIG=1` | test rig only: hidden X server settings (`MESA_VK_WSI_DEBUG=sw`, vkd3d present-wait off) and no sound |
-| `LUMEN_WINGAME_INJECT_TIMEOUT` | seconds to wait for the game window before injection fails (default 300) |
+| `LUMEN_WINGAME_INJECT_TIMEOUT` | seconds before a failing injection stops the game (default 300) |
 | `LUMEN_WINGAME_XBL_BASE` | tests only: send the Xbox Live requests to `<base>/<host><path>` (the fake server) |
 
 ## Xbox Live sign-in for the game

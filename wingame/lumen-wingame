@@ -1275,7 +1275,8 @@ def cmd_run(ver, dll, offline):
         if injector:
             progress("inject")
             deadline = time.monotonic() + float(os.environ.get("LUMEN_WINGAME_INJECT_TIMEOUT") or 300)
-            # lumen-inject.exe finds the game by its window, so it fails until that exists
+            # lumen-inject.exe waits for the game's window itself (30 s); it has to be there first, because Lumen must be in
+            # before the game reads the skin packs
             while not ((pid := find_game()) and inject(pid, injector, dll, log)):
                 if proc.poll() is not None:
                     log.flush()
@@ -1286,7 +1287,7 @@ def cmd_run(ver, dll, offline):
                     proc.wait()
                     raise Fail("ERR_INJECT_FAILED", "Lumen could not be loaded into Minecraft, so the game was "
                                "closed.", f"see {LOGS / 'game.log'}")
-                time.sleep(2)
+                time.sleep(2 if pid else 0.2)
         progress("running")
         # from here a killed helper (a crashed launcher; in the Flatpak PR_SET_PDEATHSIG sends SIGTERM) leaves the
         # player's game alone; a deliberate close is the `stop` command
